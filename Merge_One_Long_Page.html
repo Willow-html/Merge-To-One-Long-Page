@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>多頁 PDF 合併為單一超長頁</title>
+  <!-- 載入純前端 PDF 向量處理庫 pdf-lib 與打包工具 JSZip -->
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+  <script src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      max-width: 720px;
+      margin: 40px auto;
+      padding: 0 20px;
+      background: #f7f8fa;
+      color: #222;
+    }
+    .card {
+      background: #fff;
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.06);
+    }
+    h2 { margin-top: 0; font-size: 1.35rem; }
+    .btn-group { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+    label.btn {
+      display: inline-block;
+      padding: 10px 18px;
+      background: #0066cc;
+      color: #fff;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    label.btn.secondary { background: #4a5568; }
+    input[type="file"] { display: none; }
+    button#downloadZipBtn {
+      padding: 10px 18px;
+      background: #16a34a;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      font-size: 1rem;
+      font-weight: 500;
+      cursor: pointer;
+      display: none;
+      margin-top: 16px;
+    }
+    button#downloadZipBtn:disabled { background: #9ca3af; cursor: not-allowed; }
+    #log {
+      margin-top: 18px;
+      background: #1e1e1e;
+      color: #e5e7eb;
+      padding: 14px;
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+      line-height: 1.6;
+      max-height: 360px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>📄 多頁 PDF 合併為超長單頁（本機離線處理）</h2>
+    <p style="color:#555; font-size:0.92rem;">所有檔案皆在瀏覽器記憶體內運算，不會上傳至任何伺服器。</p>
+
+    <div class="btn-group">
+      <!-- 電腦與手機通用：一次選取多個 PDF -->
+      <label class="btn">
+        選取多個 PDF 檔案
+        <input type="file" id="filesInput" accept="application/pdf" multiple />
+      </label>
+
+      <!-- 桌面瀏覽器專用：直接選取整個資料夾 -->
+      <label class="btn secondary">
+        選取整個資料夾（電腦版）
+        <input type="file" id="folderInput" webkitdirectory directory multiple />
+      </label>
+    </div>
+
+    <div id="log">等待選取檔案...</div>
+    <button id="downloadZipBtn">📦 下載全部合併結果 (One_Long_Page.zip)</button>
+  </div>
+
+  <script>
+    const { PDFDocument } = PDFLib;
+    const logEl = document.getElementById("log");
+    const downloadZipBtn = document.getElementById("downloadZipBtn");
+    let currentZip = null;
+
+    function appendLog(text) {
+      logEl.textContent += "\n" + text;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    async function mergeSinglePdf(arrayBuffer) {
+      const srcDoc = await PDFDocument.load(arrayBuffer);
+      const pages = srcDoc.getPages();
+      const pageCount = pages.length;
+      if (pageCount === 0) throw new Error("檔案無頁面");
+
+      // 計算最大寬度與總高度
+      let maxWidth = 0;
+      let totalHeight = 0;
+      const dimensions = pages.map(p => {
+        const { width, height } = p.getSize();
+        if (width > maxWidth) maxWidth = width;
+        totalHeight += height;
+        return { width, height };
+      });
+
+      const outDoc = await PDFDocument.create();
+      const longPage = outDoc.addPage([maxWidth, totalHeight]);
+
+      // 嵌入所有頁面並由上往下排列（注意 pdf-lib 的 Y 軸原點在左下角）
+      const embeddedPages = await outDoc.embedPages(pages);
+      let currentY = totalHeight;
+
+      for (let i = 0; i < pageCount; i++) {
+        const { width, height } = dimensions[i];
+        currentY -= height;
+        const x0 = (maxWidth - width) / 2; // 寬度不同時置中對齊
+        longPage.drawPage(embeddedPages[i], {
+          x: x0,
+          y: currentY,
+          width: width,
+          height: height
+        });
+      }
+
+      const mergedBytes = await outDoc.save();
+      return {
+        bytes: mergedBytes,
+        info: `原 ${pageCount} 頁 -> ${Math.round(maxWidth)} x ${Math.round(totalHeight)} pt`
+      };
+    }
+
+    async function handleFiles(fileList) {
+      // 過濾出第一層的 PDF 檔案（若選資料夾，排除子資料夾與已合併資料夾）
+      const pdfFiles = Array.from(fileList)
+        .filter(f => {
+          const isPdf = f.name.toLowerCase().endsWith(".pdf");
+          const parts = f.webkitRelativePath ? f.webkitRelativePath.split("/") : [];
+          const isTopLevel = parts.length <= 2; // 僅限所選資料夾第一層
+          return isPdf && isTopLevel;
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      if (pdfFiles.length === 0) {
+        logEl.textContent = "⚠️ 沒有找到任何有效的 PDF 檔案。";
+        downloadZipBtn.style.display = "none";
+        return;
+      }
+
+      logEl.textContent = `找到 ${pdfFiles.length} 個 PDF 檔案，開始合併...\n` + "-".repeat(45);
+      downloadZipBtn.style.display = "none";
+      currentZip = new JSZip();
+      const folder = currentZip.folder("One_Long_Page");
+      let successCount = 0;
+
+      for (const file of pdfFiles) {
+        try {
+          const buffer = await file.arrayBuffer();
+          const { bytes, info } = await mergeSinglePdf(buffer);
+          folder.file(file.name, bytes);
+          appendLog(`✅ 成功：${file.name} (${info})`);
+          successCount++;
+        } catch (err) {
+          appendLog(`❌ 失敗：${file.name} -> ${err.message}`);
+        }
+      }
+
+      appendLog("-".repeat(45));
+      appendLog(`處理完成！共成功合併 ${successCount} / ${pdfFiles.length} 個檔案。`);
+
+      if (successCount > 0) {
+        downloadZipBtn.style.display = "inline-block";
+      }
+    }
+
+    document.getElementById("filesInput").addEventListener("change", e => handleFiles(e.target.files));
+    document.getElementById("folderInput").addEventListener("change", e => handleFiles(e.target.files));
+
+    downloadZipBtn.addEventListener("click", async () => {
+      if (!currentZip) return;
+      downloadZipBtn.disabled = true;
+      downloadZipBtn.textContent = "⏳ 正在打包 ZIP...";
+      const blob = await currentZip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "One_Long_Page.zip";
+      a.click();
+      URL.revokeObjectURL(url);
+      downloadZipBtn.disabled = false;
+      downloadZipBtn.textContent = "📦 下載全部合併結果 (One_Long_Page.zip)";
+    });
+  </script>
+</body>
+</html>
